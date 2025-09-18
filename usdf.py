@@ -8,6 +8,7 @@ from eth_account import Account
 import bip44.utils
 from mnemonic import Mnemonic
 import time
+from datetime import datetime
 import requests
 import loguru
 from loguru import logger
@@ -50,7 +51,7 @@ class BscTransaction:
             "https://bsc-dataseed3.binance.org/",
             "https://bsc-dataseed4.binance.org/",
             "https://bsc.nodereal.io",
-            "https://rpc.ankr.com/bsc",
+            # "https://rpc.ankr.com/bsc",
             "https://bsc.publicnode.com",
             "https://1rpc.io/bnb"
         ]
@@ -642,18 +643,25 @@ class AstherusBinding:
             self.session.proxies.update(proxies)
             logger.info(f"使用代理: {proxy}")
 
-    def make_session_request(self, method, url, json_data=None):
+    def make_session_request(self, method, url, json_data=None, data=None, extra_headers=None):
         """使用session发送请求"""
         headers = self.generate_random_headers()
-        
+        if extra_headers:
+            headers.update(extra_headers)
+
         try:
-            response = self.session.request(
-                method=method,
-                url=url,
-                headers=headers,
-                json=json_data,
-                timeout=10
-            )
+            request_kwargs = {
+                "method": method,
+                "url": url,
+                "headers": headers,
+                "timeout": 10
+            }
+            if json_data is not None:
+                request_kwargs["json"] = json_data
+            if data is not None:
+                request_kwargs["data"] = data
+
+            response = self.session.request(**request_kwargs)
             response.raise_for_status()
             return response.json()
         except Exception as e:
@@ -1000,6 +1008,340 @@ class AstherusBinding:
             logger.error(f"查询空投信息时出错: {str(e)}")
             return None
 
+    def _should_claim_airdrop(self, info):
+        """判断是否需要领取空投"""
+        if not info:
+            return False
+
+        try:
+            amount = float(info.get("amount", 0) or 0)
+        except (TypeError, ValueError):
+            amount = 0
+
+        if amount <= 0:
+            return False
+
+        claimed_time = info.get("claimedTime")
+        if claimed_time not in (None, 0, "0", ""):
+            return False
+
+        return True
+            
+    def collect_tokens(self, wallet_address: str, private_key: str):
+        """
+        归集指定地址的代币到目标地址
+        """
+        try:
+            # 配置
+            target_address = "你的地址"  # 归集到的目标地址
+            token_addresses = {
+                "TOKEN1": "0x917AF46B3C3c6e1Bb7286B9F59637Fb7C65851Fb",
+                "TOKEN2": "0x5A110fC00474038f6c02E89C707D638602EA44B5",
+                "USDT": "0x55d398326f99059fF775485246999027B3197955"
+            }
+            
+            logger.info(f"\n开始归集钱包: {wallet_address}")
+            bsc = BscTransaction()  # 创建BSC交易实例
+            
+            # 转换所有地址为checksum格式
+            target_address = bsc.web3.to_checksum_address(target_address)
+            wallet_address = bsc.web3.to_checksum_address(wallet_address)
+            token_addresses = {k: bsc.web3.to_checksum_address(v) for k, v in token_addresses.items()}
+            
+            # 检查并转移代币
+            for token_name, token_address in token_addresses.items():
+                try:
+                    # 查询代币余额
+                    balance = bsc.get_token_balance(token_address, wallet_address)
+                    if balance and balance > 0:
+                        logger.info(f"{token_name}余额: {balance}")
+                        
+                        # ERC20代币转账数据
+                        contract = bsc.web3.eth.contract(
+                            address=token_address,
+                            abi=[{
+                                "constant": False,
+                                "inputs": [
+                                    {"name": "_to", "type": "address"},
+                                    {"name": "_value", "type": "uint256"}
+                                ],
+                                "name": "transfer",
+                                "outputs": [{"name": "", "type": "bool"}],
+                                "type": "function"
+                            }]
+                        )
+                        
+                        # 构建交易
+                        tx = contract.functions.transfer(
+                            target_address,
+                            balance
+                        ).build_transaction({
+                            'from': wallet_address,
+                            'nonce': bsc.web3.eth.get_transaction_count(wallet_address),
+                            'gas': 100000,
+                            'maxFeePerGas': bsc.web3.to_wei('0.101', 'gwei'),  # base fee + priority fee
+                            'maxPriorityFeePerGas': bsc.web3.to_wei('0.101', 'gwei'),
+                            'chainId': 56
+                        })
+                        
+                        # 签名并发送交易
+                        signed_tx = bsc.web3.eth.account.sign_transaction(tx, private_key)
+                        tx_hash = bsc.web3.eth.send_raw_transaction(signed_tx.rawTransaction)
+                        
+                        # 等待交易确认
+                        logger.info(f"正在归集{token_name}，交易哈希: {bsc.web3.to_hex(tx_hash)}")
+                        bsc.wait_for_transaction(tx_hash)
+                        logger.success(f"{token_name}归集完成")
+                        
+                except Exception as e:
+                    logger.error(f"归集{token_name}时出错: {str(e)}")
+                
+                time.sleep(random.uniform(3, 6))  # 添加随机延迟
+            
+            # 最后转移剩余的BNB
+            try:
+                balance = bsc.web3.eth.get_balance(wallet_address)
+                if balance > 0:
+                    # 预留一些gas费用
+                    gas_reserve = bsc.web3.to_wei('0.0000035', 'ether')  # 预留0.000003 BNB作为gas
+                    if balance > gas_reserve:
+                        amount_to_send = balance - gas_reserve
+                        
+                        # 构建BNB转账交易
+                        tx = {
+                            'nonce': bsc.web3.eth.get_transaction_count(wallet_address),
+                            'to': target_address,
+                            'value': amount_to_send,
+                            'gas': 21000,
+                            'maxFeePerGas': bsc.web3.to_wei('0.101', 'gwei'),
+                            'maxPriorityFeePerGas': bsc.web3.to_wei('0.101', 'gwei'),
+                            'chainId': 56
+                        }
+                        
+                        # 签名并发送交易
+                        signed_tx = bsc.web3.eth.account.sign_transaction(tx, private_key)
+                        tx_hash = bsc.web3.eth.send_raw_transaction(signed_tx.rawTransaction)
+                        
+                        # 等待交易确认
+                        logger.info(f"正在归集BNB，交易哈希: {bsc.web3.to_hex(tx_hash)}")
+                        bsc.wait_for_transaction(tx_hash)
+                        logger.success("BNB归集完成")
+                
+            except Exception as e:
+                logger.error(f"归集BNB时出错: {str(e)}")
+            
+            logger.success(f"钱包 {wallet_address} 归集完成！")
+            return True
+            
+        except Exception as e:
+            logger.error(f"归集过程出错: {str(e)}")
+            return False
+
+    def get_balance(self):
+        """
+        获取账户余额
+        """
+        try:
+            result = self.make_session_request(
+                "POST",
+                f"{self.base_url}/bapi/spot/v3/private/spot/asset-service/asset/get-user-asset",
+                {"needBtcValue": True, "needUsdValue": True}
+            )
+            if not result.get("success"):
+                raise Exception("获取余额失败")
+            logger.info(f"余额信息: {result}")
+            return result
+        except Exception as e:
+            logger.error(f"获取余额失败: {str(e)}")
+            return None
+
+    def sign_withdraw_message(self, private_key: str, amount: str, address: str, nonce: int):
+        """
+        生成提款签名
+        """
+        message = {
+            "type": "Withdraw",
+            "destination": address,
+            "destination Chain": "BSC",
+            "aster chain": "Mainnet",
+            "token": "USDT",
+            "amount": amount,
+            "fee": "0.1",
+            "nonce": nonce
+        }
+        
+        # 使用web3.py签名EIP712消息
+        from eth_account.messages import encode_typed_data
+        
+        domain = {
+            "name": "Aster",
+            "version": "1",
+            "chainId": 56,
+            "verifyingContract": "0x0000000000000000000000000000000000000000"
+        }
+        
+        types = {
+            "EIP712Domain": [
+                {"name": "name", "type": "string"},
+                {"name": "version", "type": "string"},
+                {"name": "chainId", "type": "uint256"},
+                {"name": "verifyingContract", "type": "address"}
+            ],
+            "Action": [
+                {"name": "type", "type": "string"},
+                {"name": "destination", "type": "address"},
+                {"name": "destination Chain", "type": "string"},
+                {"name": "token", "type": "string"},
+                {"name": "amount", "type": "string"},
+                {"name": "fee", "type": "string"},
+                {"name": "nonce", "type": "uint256"},
+                {"name": "aster chain", "type": "string"},
+            ]
+        }
+        
+        structured_data = {
+            "types": types,
+            "primaryType": "Action",
+            "domain": domain,
+            "message": message
+        }
+        
+        # 签名
+        signed_message = self.web3.eth.account.sign_typed_data(
+            private_key=private_key,
+            # domain_data=domain,
+            # message_types=types,
+            # message_data=message,
+            full_message=structured_data
+        )
+        
+        return signed_message.signature.hex()
+
+    def withdraw_usdt(self, private_key: str, address: str, amount: str):
+        """
+        提取USDT到指定地址
+        :param private_key: 私钥
+        :param address: 提款地址
+        :param amount: 提款金额
+        """
+        try:
+            # 生成nonce
+            nonce = int(time.time() * 1000000)
+            
+            # 生成签名
+            signature = self.sign_withdraw_message(private_key, amount, address, nonce)
+            
+            # 发送提款请求
+            result = self.make_session_request(
+                "POST",
+                f"{self.base_url}/bapi/futures/v1/private/future/aster/user-withdraw",
+                {
+                    "amount": amount,
+                    "receiver": address,
+                    "currency": "USDT",
+                    "chainId": 56,
+                    "network": "EVM",
+                    "fee": "0.1",
+                    "nonce": nonce,
+                    "userSignature": signature,
+                    "accountType": "spot"
+                }
+            )
+            
+            if not result.get("success"):
+                raise Exception(f"提款失败: {result.get('message', 'Unknown error')}")
+                
+            logger.success(f"提款请求成功: {result}")
+            return result
+            
+        except Exception as e:
+            logger.error(f"提款失败: {str(e)}")
+            return None
+
+    def sell_aster(self, quantity: str):
+        """
+        卖出ASTER
+        :param quantity: 卖出数量
+        """
+        try:
+            result = self.make_session_request(
+                "POST",
+                f"{self.base_url}/bapi/spot/v1/private/spot/mbxgateway/order/place",
+                {
+                    "symbol": "ASTERUSDT",
+                    "side": "SELL",
+                    "type": "MARKET",
+                    "quantity": str(quantity)
+                }
+            )
+            if not result.get("success"):
+                raise Exception("卖出ASTER失败")
+            logger.info(f"卖出结果: {result}")
+            return result
+        except Exception as e:
+            logger.error(f"卖出ASTER失败: {str(e)}")
+            return None
+
+    def check_and_sell_aster(self, address: str, min_aster: float = 0.01):
+        """
+        检查并卖出ASTER
+        :param address: 钱包地址
+        :param min_aster: 最小卖出数量
+        """
+        try:
+            # 1. 获取余额
+            balance_info = self.get_balance()
+            logger.info(f"当前余额: {balance_info}")
+            if not balance_info or not balance_info.get('data'):
+                return None
+
+            # 找到ASTER资产
+            aster = next((x for x in balance_info['data'] if x['asset'] == 'ASTER'), None)
+            if not aster or float(aster['free']) < min_aster:
+                logger.info(f"ASTER余额不足: {aster['free'] if aster else 0}")
+                return None
+
+            qty = float(aster['free'])
+            logger.info(f"准备卖出ASTER: {qty}")
+
+            # 2. 卖出ASTER
+            sell_result = self.sell_aster(qty)
+            logger.info(f"卖出交易结果: {sell_result}")
+
+            # 3. 卖出后再次检查余额
+            time.sleep(random.uniform(2, 4))
+            after_balance = self.get_balance()
+            logger.info(f"卖出后余额: {after_balance}")
+
+            return {
+                "before_balance": balance_info,
+                "sell_result": sell_result,
+                "after_balance": after_balance
+            }
+
+        except Exception as e:
+            logger.error(f"检查并卖出ASTER失败: {str(e)}")
+            return None
+
+    def claim_airdrop(self, address: str):
+        """领取空投"""
+        logger.info("检测到可领取空投，正在发送领取请求...")
+        try:
+            result = self.make_session_request(
+                "POST",
+                f"{self.base_url}/bapi/futures/v1/private/future/web3/airdrop/claim",
+                data="",
+                extra_headers={"content-type": "application/x-www-form-urlencoded"}
+            )
+            if result.get("success"):
+                logger.success(f"领取空投成功 - 地址: {address}")
+            else:
+                logger.error(f"领取空投失败: {result.get('message') or result.get('code')}")
+            return result
+        except Exception as e:
+            logger.error(f"领取空投时出错: {str(e)}")
+            return None
+
     def check_airdrop_for_wallet(self, address: str, private_key: str, account_id: int = -1):
         """
         对单个钱包执行完整的空投查询流程
@@ -1016,8 +1358,36 @@ class AstherusBinding:
                 
             # 2. 查询空投信息
             airdrop_info = self.get_airdrop_info(address)
-            
-            return airdrop_info
+            if not airdrop_info:
+                return None
+
+            result_info = dict(airdrop_info)
+
+            if self._should_claim_airdrop(airdrop_info):
+                logger.info("检测到未领取的空投，准备领取...")
+                claim_response = self.claim_airdrop(address)
+                result_info["_claimAttempted"] = True
+
+                if claim_response and claim_response.get("success"):
+                    result_info["_claimSuccess"] = True
+                    time.sleep(random.uniform(2, 4))
+                    updated_info = self.get_airdrop_info(address)
+                    if updated_info:
+                        result_info.update(updated_info)
+                else:
+                    result_info["_claimSuccess"] = False
+                    if isinstance(claim_response, dict):
+                        result_info["_claimError"] = claim_response.get("message") or claim_response.get("code")
+                    else:
+                        result_info["_claimError"] = "request_failed"
+            else:
+                result_info["_claimAttempted"] = False
+                if result_info.get("claimedTime") not in (None, 0, "0", ""):
+                    logger.info("空投已领取，无需再次领取")
+                else:
+                    logger.info("空投金额为0，跳过领取步骤")
+
+            return result_info
             
         except Exception as e:
             logger.error(f"查询钱包 {address} 空投时出错: {str(e)}")
@@ -1039,7 +1409,7 @@ class AstherusBinding:
         wallets = self.wallet_manager.wallets[start_index:end_index]
         results = {}
         
-        for i, wallet in enumerate(wallets, start=start_index):
+        for i, wallet in enumerate(wallets):
             try:
                 address = wallet['evm']
                 private_key = wallet['privateKey']
@@ -1060,7 +1430,7 @@ class AstherusBinding:
             
             # 添加间隔，避免请求过于频繁
             if i < len(wallets) - 1:
-                delay = random.uniform(10, 30)
+                delay = random.uniform(1, 3)
                 logger.info(f"等待 {delay:.1f} 秒后处理下一个钱包...")
                 time.sleep(delay)
         
@@ -1172,6 +1542,93 @@ class AstherusBinding:
             json.dump(complete_data, f, indent=2, ensure_ascii=False)
             
         logger.info(f"完整查询结果已保存至: {complete_file}")
+        
+    def test_collect_all_tokens(self, start_index: int = 0, end_index: int = None):
+        """
+        批量归集代币
+        :param start_index: 起始钱包索引
+        :param end_index: 结束钱包索引（不包含）
+        """
+        wallets = self.wallet_manager.wallets[start_index:end_index]
+        total_wallets = len(wallets)
+        
+        # 创建结果记录
+        results = []
+        success_count = 0
+        failed_count = 0
+        total_collected = defaultdict(int)
+        
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        collection_file = f"collection_results_{timestamp}.json"
+        
+        logger.info(f"\n开始批量归集代币，总计 {total_wallets} 个钱包")
+        logger.info(f"处理范围: {start_index} - {end_index if end_index else '末尾'}")
+        
+        for i, wallet in enumerate(wallets, start=1):
+            wallet_result = {
+                "address": wallet['evm'],
+                "status": "pending",
+                "tokens_collected": {},
+                "error": None
+            }
+            
+            try:
+                logger.info(f"\n处理钱包 [{i}/{total_wallets}]: {wallet['evm']}")
+                
+                # 归集代币
+                success = self.collect_tokens(wallet['evm'], wallet['privateKey'])
+                
+                if success:
+                    wallet_result["status"] = "success"
+                    success_count += 1
+                else:
+                    wallet_result["status"] = "failed"
+                    failed_count += 1
+                    wallet_result["error"] = "Collection failed"
+                
+            except Exception as e:
+                error_msg = str(e)
+                logger.error(f"处理钱包时发生错误: {error_msg}")
+                wallet_result["status"] = "failed"
+                wallet_result["error"] = error_msg
+                failed_count += 1
+            
+            results.append(wallet_result)
+            
+            # 定期保存结果
+            if i % 5 == 0 or i == total_wallets:
+                collection_data = {
+                    "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "query_range": {
+                        "start_index": start_index,
+                        "end_index": end_index,
+                        "total_wallets": total_wallets
+                    },
+                    "summary": {
+                        "processed_wallets": i,
+                        "success_count": success_count,
+                        "failed_count": failed_count,
+                        "success_rate": f"{(success_count / i * 100):.2f}%"
+                    },
+                    "wallets": results
+                }
+                
+                with open(collection_file, 'w', encoding='utf-8') as f:
+                    json.dump(collection_data, f, indent=2, ensure_ascii=False)
+            
+            # 添加随机延迟
+            if i < total_wallets:
+                delay = random.uniform(5, 10)
+                logger.info(f"等待 {delay:.1f} 秒处理下一个钱包...")
+                time.sleep(delay)
+        
+        # 打印最终统计
+        logger.info("\n归集完成！统计信息：")
+        logger.info(f"总处理钱包数: {total_wallets}")
+        logger.info(f"成功数量: {success_count}")
+        logger.info(f"失败数量: {failed_count}")
+        logger.info(f"成功率: {(success_count / total_wallets * 100):.2f}%")
+        logger.info(f"详细结果已保存至: {collection_file}")
         
     def login_process(self, address: str, private_key: str, agent_code: str, account_id: int = -1):
         """
@@ -1350,13 +1807,13 @@ def test_airdrop_check():
     from datetime import datetime
     
     # proxy_pool = ProxyPool("127.0.0.1")
-    WALLETS_DIR = "../usdf-new-keys"  # 钱包JSON文件所在目录
+    WALLETS_DIR = "../usdf-keys"  # 钱包JSON文件所在目录
     
     wallet_manager = WalletManager(WALLETS_DIR)
     astherus = AstherusBinding(None, wallet_manager)
     
     # 批量查询空投（前5个钱包）
-    results = astherus.batch_check_airdrops(start_index=0, end_index=200)
+    results = astherus.batch_check_airdrops(start_index=188, end_index=500)
     
     # 统计结果
     total = len(results)
@@ -1439,9 +1896,9 @@ def test_airdrop_check():
     
     return results
 
-if __name__ == "__main__":
-    # 取消注释下面这行来运行空投查询测试
-    test_airdrop_check()
+# if __name__ == "__main__":
+#     # 取消注释下面这行来运行空投查询测试
+#     test_airdrop_check()
     
     # proxy_pool = ProxyPool("127.0.0.1")
     # WALLETS_DIR = "../usdf-new-keys"  # 钱包JSON文件所在目录
@@ -1574,3 +2031,157 @@ if __name__ == "__main__":
 
 # if __name__ == "__main__":
 #     check_all_balances()
+
+def test_sell_and_withdraw():
+    """测试批量登录、卖出ASTER并提款USDT"""
+    import json
+    from datetime import datetime
+    
+    # proxy_pool = ProxyPool("127.0.0.1")
+    WALLETS_DIR = "../usdf-keys"  # 钱包JSON文件所在目录
+    
+    wallet_manager = WalletManager(WALLETS_DIR)
+    astherus = AstherusBinding(None, wallet_manager)
+    
+    # 保存结果的列表
+    results = []
+    
+    # 遍历所有钱包
+    for i, wallet in enumerate(wallet_manager.wallets):
+        # if i < 198:
+        #     continue  # 只处理51-55号钱包，测试用
+        try:
+            address = wallet['evm']
+            private_key = wallet['privateKey']
+            
+            logger.info(f"\n处理钱包 {i+1}/{len(wallet_manager.wallets)}: {address}")
+            
+            # 1. 先登录
+            if not astherus.airdrop_login_process(address, private_key, i):
+                logger.error(f"钱包 {address} 登录失败")
+                continue
+                
+            # 2. 检查余额
+            balance_info = astherus.get_balance()
+            if not balance_info or not balance_info.get('data'):
+                logger.error(f"获取余额失败")
+                delay = random.uniform(10, 20)
+                logger.info(f"等待 {delay:.1f} 秒后处理下一个钱包...")
+                time.sleep(delay)
+                continue
+
+            # 检查是否有ASTER需要卖出
+            sell_result = None  # 初始化sell_result变量
+            aster = next((x for x in balance_info['data'] if x['asset'] == 'ASTER'), None)
+            if aster and float(aster['free']) > 0.01:
+                # 有ASTER，需要先卖出
+                logger.info(f"发现ASTER余额: {aster['free']}，准备卖出")
+                sell_result = astherus.check_and_sell_aster(address)
+                if not sell_result:
+                    logger.error("卖出ASTER失败")
+                    continue
+                # 更新余额信息
+                balance_info = sell_result['after_balance']
+
+            # 3. 检查USDT余额并提款
+            usdt = next((x for x in balance_info['data'] if x['asset'] == 'USDT'), None)
+            if not usdt or float(usdt['free']) <= 0.2:  # 保留0.2 USDT作为手续费
+                logger.info(f"USDT余额不足: {usdt['free'] if usdt else 0}")
+                continue
+
+            # 提款金额是余额减去0.1(手续费)
+            withdraw_amount = f"{float(usdt['free']) - 0.1:.2f}"
+            logger.info(f"准备提款 {withdraw_amount} USDT")
+            withdraw_result = astherus.withdraw_usdt(private_key, address, withdraw_amount)
+
+            result_entry = {
+                "address": address,
+                "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "initial_balance": balance_info,
+                "sell_result": sell_result if aster and float(aster['free']) > 0.01 else None,
+                "withdraw_amount": withdraw_amount,
+                "withdraw_result": withdraw_result,
+                "success": bool(withdraw_result)
+            }
+            results.append(result_entry)
+            
+            if sell_result:
+                logger.success(f"钱包 {address} 卖出成功")
+                # 输出卖出前后的ASTER和USDT余额
+                try:
+                    before_aster = next((x for x in sell_result['before_balance']['data'] if x['asset'] == 'ASTER'), None)
+                    before_usdt = next((x for x in sell_result['before_balance']['data'] if x['asset'] == 'USDT'), None)
+                    after_aster = next((x for x in sell_result['after_balance']['data'] if x['asset'] == 'ASTER'), None)
+                    after_usdt = next((x for x in sell_result['after_balance']['data'] if x['asset'] == 'USDT'), None)
+                    
+                    logger.info(f"卖出前: ASTER={before_aster['free'] if before_aster else 0} USDT={before_usdt['free'] if before_usdt else 0}")
+                    logger.info(f"卖出后: ASTER={after_aster['free'] if after_aster else 0} USDT={after_usdt['free'] if after_usdt else 0}")
+                except Exception as e:
+                    logger.error(f"解析余额信息失败: {str(e)}")
+            else:
+                logger.warning(f"钱包 {address} 没有足够的ASTER或卖出失败")
+            
+            # 保存当前进度
+            result_file = f"aster_sell_results_{datetime.now().strftime('%Y%m%d')}.json"
+            with open(result_file, 'w', encoding='utf-8') as f:
+                json.dump(results, f, indent=2, ensure_ascii=False)
+            
+        except Exception as e:
+            logger.error(f"处理钱包 {i+1} 时出错: {str(e)}")
+        
+        # 添加间隔，避免请求过于频繁
+        if i < len(wallet_manager.wallets) - 1:
+            delay = random.uniform(10, 20)
+            logger.info(f"等待 {delay:.1f} 秒后处理下一个钱包...")
+            time.sleep(delay)
+    
+    # 统计结果
+    total = len(results)
+    successful = len([r for r in results if r['success']])
+    
+    # 输出统计信息
+    logger.info(f"\n=== ASTER卖出统计 ===")
+    logger.info(f"总处理钱包数: {total}")
+    logger.info(f"成功卖出: {successful}")
+    logger.info(f"失败数量: {total - successful}")
+    
+    # 保存最终结果
+    result_file = f"aster_sell_results_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+    final_data = {
+        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "statistics": {
+            "total_processed": total,
+            "successful_sells": successful,
+            "failed_sells": total - successful
+        },
+        "details": results
+    }
+    
+    with open(result_file, 'w', encoding='utf-8') as f:
+        json.dump(final_data, f, indent=2, ensure_ascii=False)
+        
+    logger.info(f"完整卖出结果已保存至: {result_file}")
+    
+    return results
+
+def collect_all_token():
+    """测试批量登录、卖出ASTER并提款USDT"""
+    import json
+    from datetime import datetime
+    
+    # proxy_pool = ProxyPool("127.0.0.1")
+    WALLETS_DIR = "../usdf-keys"  # 钱包JSON文件所在目录
+
+    wallet_manager = WalletManager(WALLETS_DIR)
+    astherus = AstherusBinding(None, wallet_manager)
+
+    # 处理所有钱包
+    astherus.test_collect_all_tokens(start_index=190, end_index=None)
+
+if __name__ == "__main__":
+    # 取消注释下面这行来运行空投查询测试
+    # test_airdrop_check()
+    
+    # 取消注释下面这行来运行ASTER卖出和提款测试
+    # test_sell_and_withdraw()
+    collect_all_token()
